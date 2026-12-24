@@ -410,13 +410,30 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
             params["x"] = px
             params["y"] = py
             params["count"] = doubleClick ? 2 : 1
+            try Task.checkCancellation()
+
+            let targetAppName = name.isEmpty ? nil : name
+
+            // In Foreground mode, deliver directly in foreground instead of firing a redundant
+            // background click first (which wastes ~1.4s and risks double-toggling controls).
+            if executionMode == .foreground {
+                await bringWindowToFront(pid: window.pid, windowID: window.id, appName: targetAppName)
+                // Best-effort hide CuaDriver's overlay cursor during foreground cghidEventTap clicks
+                // so the real warped macOS pointer does not double-stack under Cua's overlay cursor.
+                _ = try? await callDriver(method: "hide_cursor", params: ["session": "glider"], timeout: 1.0)
+                params["delivery_mode"] = "foreground"
+                try Task.checkCancellation()
+                _ = try await callDriver(method: "click", params: params, timeout: 6)
+                return doubleClick
+                    ? "Double-clicked target (foreground)"
+                    : "Clicked target (foreground)"
+            }
+
             params["delivery_mode"] = "background"
             if let capture = (stateRoot["capture_id"] as? String) ?? (state["capture_id"] as? String) {
                 params["capture_id"] = capture
             }
-            try Task.checkCancellation()
 
-            let targetAppName = name.isEmpty ? nil : name
             var needsForegroundRetry = false
             var retryReason = ""
 
@@ -446,35 +463,16 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
             }
 
             if needsForegroundRetry {
-                if executionMode == .foreground {
-                    GliderLogger.shared.info(
-                        "ClickCoord",
-                        "Click \(retryReason); bringing window pid=\(window.pid) wid=\(window.id) to front and retrying with delivery_mode=foreground"
-                    )
-                    await bringWindowToFront(pid: window.pid, windowID: window.id, appName: targetAppName)
-                    // Best-effort hide CuaDriver's overlay cursor during foreground cghidEventTap clicks
-                    // so the real warped macOS pointer does not double-stack under Cua's overlay cursor.
-                    _ = try? await callDriver(method: "hide_cursor", params: ["session": "glider"], timeout: 1.0)
-                    var fgParams = params
-                    fgParams["delivery_mode"] = "foreground"
-                    fgParams.removeValue(forKey: "capture_id")
-                    try Task.checkCancellation()
-                    _ = try await callDriver(method: "click", params: fgParams, timeout: 6)
-                    return doubleClick
-                        ? "Double-clicked target (foreground fallback)"
-                        : "Clicked target (foreground fallback)"
-                } else {
-                    GliderLogger.shared.info(
-                        "ClickCoord",
-                        "Click \(retryReason); Background mode active — skipping foreground window activation."
-                    )
-                    if retryReason.contains("window_not_key") {
-                        throw CuaDriverError.executionFailed("Window ignored background click (\(retryReason)) while Background mode is active. Switch Execution Mode to Foreground in Settings or ask to run in the foreground.")
-                    }
-                    return doubleClick
-                        ? "Double-clicked target in background (unverifiable; foreground fallback disabled in Background mode)"
-                        : "Clicked target in background (unverifiable; foreground fallback disabled in Background mode)"
+                GliderLogger.shared.info(
+                    "ClickCoord",
+                    "Click \(retryReason); Background mode active — skipping foreground window activation."
+                )
+                if retryReason.contains("window_not_key") {
+                    throw CuaDriverError.executionFailed("Window ignored background click (\(retryReason)) while Background mode is active. Switch Execution Mode to Foreground in Settings or ask to run in the foreground.")
                 }
+                return doubleClick
+                    ? "Double-clicked target in background (unverifiable; foreground fallback disabled in Background mode)"
+                    : "Clicked target in background (unverifiable; foreground fallback disabled in Background mode)"
             }
 
             return doubleClick ? "Double-clicked target in background" : "Clicked target in background"
@@ -780,12 +778,17 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
         }
         await cursorSuppressionHandler?(true)
 
+        let resolvedTarget = await resolveTargetWindow(appName: appName)
+        let useDirectForeground = (executionMode == .foreground)
+        if useDirectForeground, let target = resolvedTarget {
+            await bringWindowToFront(pid: target.pid, windowID: target.id, appName: appName)
+        }
+
         var params: [String: Any] = [
             "text": text,
-            "delivery_mode": "background",
+            "delivery_mode": useDirectForeground ? "foreground" : "background",
             "session": "glider"
         ]
-        let resolvedTarget = await resolveTargetWindow(appName: appName)
         if let target = resolvedTarget {
             params["pid"] = Int(target.pid)
             params["window_id"] = target.id
@@ -800,18 +803,6 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
             }
             return "Typed \"\(text)\" in \(appName ?? "frontmost app")"
         } catch {
-            let errText = error.localizedDescription.lowercased()
-            if executionMode == .foreground, errText.contains("window_not_key"), let target = resolvedTarget {
-                GliderLogger.shared.info("CuaDriver", "type_text refused with window_not_key in Foreground mode; activating window pid=\(target.pid) wid=\(target.id) and retrying.")
-                await bringWindowToFront(pid: target.pid, windowID: target.id, appName: appName)
-                var fgParams = params
-                fgParams["delivery_mode"] = "foreground"
-                _ = try await callDriver(method: "type_text", params: fgParams, timeout: 6.0)
-                if pressEnter {
-                    _ = try await backgroundPressKey("return", modifiers: [], appName: appName)
-                }
-                return "Typed \"\(text)\" in \(appName ?? "frontmost app") (foreground fallback)"
-            }
             GliderLogger.shared.error("CuaDriver", "backgroundType(type_text) failed for app=\(appName ?? "frontmost"): \(error.localizedDescription)")
             throw error
         }
@@ -832,6 +823,10 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
         let method: String
         var params: [String: Any] = ["session": "glider"]
         let resolvedTarget = await resolveTargetWindow(appName: appName)
+        let useDirectForeground = (executionMode == .foreground)
+        if useDirectForeground, let target = resolvedTarget {
+            await bringWindowToFront(pid: target.pid, windowID: target.id, appName: appName)
+        }
         if let target = resolvedTarget {
             params["pid"] = Int(target.pid)
             params["window_id"] = target.id
@@ -842,7 +837,7 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
         if normalizedMods.isEmpty {
             method = "press_key"
             params["key"] = normalizedKey
-            params["delivery_mode"] = "background"
+            params["delivery_mode"] = useDirectForeground ? "foreground" : "background"
         } else {
             method = "hotkey"
             params["keys"] = normalizedMods + [normalizedKey]
@@ -852,17 +847,6 @@ public actor CuaDriverBridge: AccessibilityBridgeProtocol {
             _ = try await callDriver(method: method, params: params, timeout: 5.0)
             return "Pressed \(comboDesc) in \(appName ?? "frontmost app")"
         } catch {
-            let errText = error.localizedDescription.lowercased()
-            if executionMode == .foreground, errText.contains("window_not_key"), let target = resolvedTarget {
-                GliderLogger.shared.info("CuaDriver", "\(method) refused with window_not_key in Foreground mode; activating window pid=\(target.pid) wid=\(target.id) and retrying.")
-                await bringWindowToFront(pid: target.pid, windowID: target.id, appName: appName)
-                var fgParams = params
-                if method == "press_key" {
-                    fgParams["delivery_mode"] = "foreground"
-                }
-                _ = try await callDriver(method: method, params: fgParams, timeout: 5.0)
-                return "Pressed \(comboDesc) in \(appName ?? "frontmost app") (foreground fallback)"
-            }
             GliderLogger.shared.error(
                 "CuaDriver",
                 "backgroundPressKey(\(method)) failed for \(comboDesc) app=\(appName ?? "frontmost"): \(error.localizedDescription)"
