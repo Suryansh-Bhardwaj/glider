@@ -1,0 +1,6 @@
+.build/
+build/
+GliderBackups/
+Logs/
+.DS_Store
+*.swp
