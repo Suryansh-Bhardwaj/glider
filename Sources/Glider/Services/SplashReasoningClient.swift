@@ -89,6 +89,7 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
     public private(set) var supportedReasoningEfforts: [ReasoningEffort] = ReasoningEffort.allCases
     private var paramModeCache: [String: ReasoningParamMode] = [:]
     private var canvasStateProvider: (@Sendable () async -> String?)?
+    private var activeRunID: UUID?
     private var isCancelledFlag = false
 
     // PRESENT (live) screen state — cleared & demoted to PAST on any mutating action or app/window switch
@@ -216,7 +217,9 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
     }
 
     public func cancelInFlight() async {
-        isCancelledFlag = true
+        if activeRunID != nil {
+            isCancelledFlag = true
+        }
         pendingSteeringNotes.removeAll()
         activeRequest.cancel()
         await toolExecutor.cancelRunningProcess()
@@ -320,8 +323,15 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         prompt: String,
         onProgress: (@Sendable (ReasoningProgressUpdate) -> Void)? = nil
     ) async throws -> ReasoningResponse {
+        let runID = UUID()
+        activeRunID = runID
         isCancelledFlag = false
         pendingSteeringNotes.removeAll()
+        defer {
+            if activeRunID == runID {
+                activeRunID = nil
+            }
+        }
 
         let overrideMode = detectExecutionModeOverride(in: prompt)
         let effectiveExecutionMode = overrideMode ?? configuration.executionMode
@@ -332,10 +342,15 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         let modelID = try await resolveModelID()
         let liveApp = await captureActiveAppSnapshot()
 
-        // Demote PRESENT -> PAST if the frontmost app or active window changed since last observation.
-        if let currentPresent = presentScreenState, currentPresent.appSnapshot != liveApp {
-            demotePresentScreenState(reason: "app/window switch to \(liveApp.displayLabel)")
-            presentWasDemotedByAction = true
+        // Demote PRESENT -> PAST if the frontmost app/window changed or the observation is stale (>15s).
+        if let currentPresent = presentScreenState {
+            if currentPresent.appSnapshot != liveApp {
+                demotePresentScreenState(reason: "app/window switch to \(liveApp.displayLabel)")
+                presentWasDemotedByAction = true
+            } else if Date().timeIntervalSince(currentPresent.capturedAt) > 15.0 {
+                demotePresentScreenState(reason: "stale screen observation (>15s)")
+                presentWasDemotedByAction = true
+            }
         } else if let prevApp = lastObservedApp, prevApp != liveApp {
             presentWasDemotedByAction = true
         }
@@ -371,10 +386,15 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
                     ? "AX failed"
                     : (wantsVisual ? "user requested visual inspection" : "AX returned only \(elementCount) elements")
                 onProgress?(.runningTool(name: "capture_screen_vision", detail: "Refreshing live screen…", effort: effort))
+                let visionArgsData = try? JSONSerialization.data(
+                    withJSONObject: ["reason": "Auto-refill fallback (\(fallbackReason)) for \(liveApp.appName)"],
+                    options: [.sortedKeys]
+                )
+                let visionArgsJSON = visionArgsData.map { String(decoding: $0, as: UTF8.self) } ?? "{}"
                 let visionCall = PendingToolCall(
                     id: "auto_present_capture",
                     name: "capture_screen_vision",
-                    argumentsJSON: "{\"reason\":\"Auto-refill fallback (\(fallbackReason)) for \(liveApp.appName)\"}"
+                    argumentsJSON: visionArgsJSON
                 )
                 let visionOutput = await toolExecutor.execute(visionCall)
                 if visionOutput.success {
@@ -428,7 +448,15 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         _ plan: DryRunPlan,
         onProgress: (@Sendable (ReasoningProgressUpdate) -> Void)? = nil
     ) async throws -> ReasoningResponse {
+        let runID = UUID()
+        activeRunID = runID
         isCancelledFlag = false
+        defer {
+            if activeRunID == runID {
+                activeRunID = nil
+            }
+        }
+        let planEffort = plan.effortUsed
         var outputs: [String] = []
         var anyFailure = false
 
@@ -436,7 +464,7 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             if isCancelledFlag || Task.isCancelled {
                 throw SplashClientError.cancelled
             }
-            onProgress?(.runningTool(name: call.name, detail: friendlyToolLabel(call), effort: .low))
+            onProgress?(.runningTool(name: call.name, detail: friendlyToolLabel(call), effort: planEffort))
             let result = await toolExecutor.execute(call)
             outputs.append(result.content)
             recordArtifacts(from: result.content)
@@ -463,7 +491,7 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         return ReasoningResponse(
             summary: summary,
             detail: combined.count > summary.count ? combined : nil,
-            effortUsed: .low,
+            effortUsed: planEffort,
             isStructuredToolResult: outputs.count > 1
         )
     }
@@ -727,7 +755,6 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
                         ]
                     ])
                 }
-                pruneOldLoopContext(in: &messages)
 
                 // Guardrail B: Stop retrying if tools keep failing.
                 if consecutiveToolFailures >= 2 || totalToolFailures >= 3 {
@@ -866,12 +893,60 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         return "\(call.name)::\(normalizedArgs)"
     }
 
-    /// Keeps the active tool-loop `messages` lean across long multi-round runs by retaining only
-    /// the most recent screenshot attachments and bulky `inspect_screen` AX trees.
+    private static let estimatedToolSchemaTokens: Int = {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: LocalToolExecutor.openAIToolSchemas,
+            options: [.sortedKeys]
+        ) else {
+            return 5_500
+        }
+        return max(1, data.count / 4)
+    }()
+
+    /// Lightweight, read-only token estimate for the prompt sent to Splash.
+    /// Counts static tool schemas, text (~4 chars/token), and vision attachments (~1,600 tokens each).
+    private func estimatePromptTokens(for messages: [[String: Any]]) -> Int {
+        var total = Self.estimatedToolSchemaTokens
+        for msg in messages {
+            total += 6 // role + message framing overhead
+            if let text = msg["content"] as? String {
+                total += text.count / 4
+            } else if let parts = msg["content"] as? [[String: Any]] {
+                for part in parts {
+                    if (part["type"] as? String) == "image_url" {
+                        total += 1_600
+                    } else if let text = part["text"] as? String {
+                        total += text.count / 4
+                    }
+                }
+            }
+            if let toolCalls = msg["tool_calls"] as? [[String: Any]] {
+                for call in toolCalls {
+                    total += 8
+                    if let fn = call["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String {
+                            total += name.count / 4
+                        }
+                        if let args = fn["arguments"] as? String {
+                            total += args.count / 4
+                        }
+                    }
+                }
+            }
+        }
+        return total
+    }
+
+    /// Hysteresis (batch) pruning for the active tool-loop `messages`:
+    /// keeps `messages` strictly append-only between cleanup batches so Splash's KV prefix cache
+    /// stays valid across turns, only batch-pruning when a high-water mark or token safety valve hits.
     private func pruneOldLoopContext(
         in messages: inout [[String: Any]],
-        maxScreenshots: Int = 2,
-        maxAXTrees: Int = 3
+        screenshotTriggerCount: Int = 8,
+        keepScreenshots: Int = 2,
+        axTriggerCount: Int = 12,
+        keepAXTrees: Int = 4,
+        tokenSafetyValve: Int = 38_000
     ) {
         var screenshotIndices: [Int] = []
         var axToolIndices: [Int] = []
@@ -891,9 +966,23 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             }
         }
 
+        let beforeScreenshots = screenshotIndices.count
+        let beforeAX = axToolIndices.count
+        let estTokens = estimatePromptTokens(for: messages)
+
+        let screenshotTriggered = beforeScreenshots >= screenshotTriggerCount
+        let axTriggered = beforeAX >= axTriggerCount
+        let tokenValveTriggered = estTokens >= tokenSafetyValve
+
+        let shouldPruneScreenshots = screenshotTriggered || (tokenValveTriggered && beforeScreenshots > keepScreenshots)
+        let shouldPruneAX = axTriggered || (tokenValveTriggered && beforeAX > keepAXTrees)
+
+        // Stay strictly append-only between batch prune events.
+        guard shouldPruneScreenshots || shouldPruneAX else { return }
+
         var prunedScreenshots = 0
-        if screenshotIndices.count > maxScreenshots {
-            for idx in screenshotIndices.dropLast(maxScreenshots) {
+        if shouldPruneScreenshots && beforeScreenshots > keepScreenshots {
+            for idx in screenshotIndices.dropLast(keepScreenshots) {
                 var replacement = "[Older screenshot pruned to save context]"
                 if let parts = messages[idx]["content"] as? [[String: Any]] {
                     for part in parts {
@@ -911,17 +1000,26 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         }
 
         var prunedAX = 0
-        if axToolIndices.count > maxAXTrees {
-            for idx in axToolIndices.dropLast(maxAXTrees) {
+        if shouldPruneAX && beforeAX > keepAXTrees {
+            for idx in axToolIndices.dropLast(keepAXTrees) {
                 messages[idx]["content"] = "[Older inspect_screen tree pruned to save context]"
                 prunedAX += 1
             }
         }
 
         if prunedScreenshots > 0 || prunedAX > 0 {
+            let afterScreenshots = beforeScreenshots - prunedScreenshots
+            let afterAX = beforeAX - prunedAX
+            let postEstTokens = estimatePromptTokens(for: messages)
+            var triggers: [String] = []
+            if screenshotTriggered { triggers.append("screenshots") }
+            if axTriggered { triggers.append("ax") }
+            if tokenValveTriggered { triggers.append("token_valve") }
+            let triggerLabel = triggers.joined(separator: "+")
+
             GliderLogger.shared.info(
                 "ContextPrune",
-                "Pruned \(prunedScreenshots) older screenshot(s) and \(prunedAX) older AX tree(s) (kept latest \(maxScreenshots) screenshots / \(maxAXTrees) AX trees)."
+                "batch_prune screenshots=\(beforeScreenshots)->\(afterScreenshots) ax=\(beforeAX)->\(afterAX) est_tokens=\(estTokens)->\(postEstTokens) trigger=\(triggerLabel)"
             )
         }
     }
@@ -951,12 +1049,42 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
 
     private func captureActiveAppSnapshot() async -> ActiveAppSnapshot {
         await MainActor.run { () -> ActiveAppSnapshot in
-            let front = NSWorkspace.shared.frontmostApplication
-            let appName = front?.localizedName ?? "Unknown"
-            let bundleID = front?.bundleIdentifier ?? ""
-            var windowTitle = ""
-            if let pid = front?.processIdentifier,
-               let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            let selfPID = getpid()
+            let isExcludedApp: (NSRunningApplication) -> Bool = { app in
+                if app.processIdentifier == selfPID { return true }
+                let bid = (app.bundleIdentifier ?? "").lowercased()
+                let name = (app.localizedName ?? "").lowercased()
+                return bid.contains("cuadriver") || name == "cuadriver" || name == "cua driver"
+            }
+
+            let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+
+            var targetApp = NSWorkspace.shared.frontmostApplication
+            var resolvedWindowTitle = ""
+            if let front = targetApp, isExcludedApp(front) {
+                targetApp = nil
+                for win in windowList {
+                    let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+                    guard layer == 0 else { continue }
+                    let ownerPID = (win[kCGWindowOwnerPID as String] as? Int32) ?? -1
+                    guard ownerPID > 0, ownerPID != selfPID,
+                          let candidate = NSRunningApplication(processIdentifier: ownerPID),
+                          candidate.activationPolicy == .regular,
+                          !isExcludedApp(candidate) else {
+                        continue
+                    }
+                    targetApp = candidate
+                    if let name = win[kCGWindowName as String] as? String {
+                        resolvedWindowTitle = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    break
+                }
+            }
+
+            let appName = targetApp?.localizedName ?? "Unknown"
+            let bundleID = targetApp?.bundleIdentifier ?? ""
+            var windowTitle = resolvedWindowTitle
+            if windowTitle.isEmpty, let pid = targetApp?.processIdentifier {
                 for win in windowList {
                     let ownerPID = (win[kCGWindowOwnerPID as String] as? Int32) ?? -1
                     let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
@@ -1088,9 +1216,9 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         effectiveExecutionMode: ExecutionMode,
         isExecutionModeOverride: Bool
     ) async -> [[String: Any]] {
-        var systemContent = Self.baseSystemPrompt
-
-        // Section 1: PAST (earlier turns, superseded screen states, and file artifacts)
+        // Keep the system message 100% static across turns so Splash's KV prefix cache
+        // reuses the entire tool-schema + base-system-prompt prefix on every request.
+        // Dynamic PAST and PRESENT state belongs in the user turn below.
         var pastLines: [String] = []
         var charBudget = maxMemoryChars
         var selectedTurns: [MemoryTurn] = []
@@ -1118,8 +1246,8 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             pastLines.append("- Recent files/artifacts: \(artifacts)")
         }
 
-        systemContent += "\n\n### PAST (earlier turns & superseded screen states — do NOT treat as current)\n"
-        systemContent += pastLines.isEmpty ? "- (none)" : pastLines.joined(separator: "\n")
+        let pastBlock = "### PAST (earlier turns & superseded screen states — do NOT treat as current)\n"
+            + (pastLines.isEmpty ? "- (none)" : pastLines.joined(separator: "\n"))
 
         // Section 2: PRESENT (live state right now)
         let modeSource = isExecutionModeOverride ? "per-prompt override" : "default setting"
@@ -1139,10 +1267,11 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             presentLines.append("- Live screen observation: EMPTY (no fresh screen observation for the current state yet — call `inspect_screen` FIRST before reading, clicking, typing, or answering about the screen; use `capture_screen_vision` only as a fallback).")
         }
 
-        systemContent += "\n\n### PRESENT (live state right now)\n" + presentLines.joined(separator: "\n")
+        let presentBlock = "### PRESENT (live state right now)\n" + presentLines.joined(separator: "\n")
+        let dynamicContext = "\(pastBlock)\n\n\(presentBlock)"
 
         var messages: [[String: Any]] = [
-            ["role": "system", "content": systemContent]
+            ["role": "system", "content": Self.baseSystemPrompt]
         ]
 
         if let shot = presentScreenState?.visionScreenshot, !shot.jpegBase64.isEmpty {
@@ -1151,7 +1280,7 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
                 "content": [
                     [
                         "type": "text",
-                        "text": "### PRESENT (live state right now)\nFrontmost app/window: \(liveApp.displayLabel)\nFallback downscaled screenshot (\(shot.imageWidth)x\(shot.imageHeight)) attached.\n\nTargeting hierarchy:\n1) Prefer inspect_screen -> ui_interact(element_index) for clicks, typing, Calculator, TextEdit, Safari/Chrome controls, and standard web links/buttons.\n2) Use coordinate_space=\"vision_pixels\" ONLY when the target isn't exposed in AX (e.g., canvas games or missing AX elements) or when point_or_draw needs a visual region that AX didn't return.\n\nUser request: \(currentPrompt)"
+                        "text": "\(dynamicContext)\n\nFallback downscaled screenshot (\(shot.imageWidth)x\(shot.imageHeight)) attached.\n\nTargeting hierarchy:\n1) Prefer inspect_screen -> ui_interact(element_index) for clicks, typing, Calculator, TextEdit, Safari/Chrome controls, and standard web links/buttons.\n2) Use coordinate_space=\"vision_pixels\" ONLY when the target isn't exposed in AX (e.g., canvas games or missing AX elements) or when point_or_draw needs a visual region that AX didn't return.\n\nUser request: \(currentPrompt)"
                     ],
                     [
                         "type": "image_url",
@@ -1162,7 +1291,10 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
                 ]
             ])
         } else {
-            messages.append(["role": "user", "content": currentPrompt])
+            messages.append([
+                "role": "user",
+                "content": "\(dynamicContext)\n\nUser request: \(currentPrompt)"
+            ])
         }
 
         return messages
@@ -1240,7 +1372,8 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
 
         let timeout = requestTimeout(for: effort)
         let tokenBudget = maxTokens(for: effort)
-        let toolsCount = allowTools ? LocalToolExecutor.openAIToolSchemas.count : 0
+        let toolsCount = LocalToolExecutor.openAIToolSchemas.count
+        let toolChoiceLabel = allowTools ? "auto" : "none"
 
         var lastError: Error = SplashClientError.invalidResponse("No response from backend")
         for mode in modesToTry {
@@ -1256,11 +1389,13 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             applyAuthHeader(to: &request)
             request.timeoutInterval = timeout
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            // Use .sortedKeys so Swift's per-process randomized Dictionary hash seed never
+            // shuffles tool-schema or message keys between POSTs and invalidates Splash's KV prefix cache.
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
             GliderLogger.shared.info(
                 "Backend",
-                "POST /chat/completions effort=\(effort.rawValue) mode=\(mode.rawValue) max_tokens=\(tokenBudget) timeout=\(Int(timeout))s tools=\(toolsCount) msgs=\(messages.count)"
+                "POST /chat/completions effort=\(effort.rawValue) mode=\(mode.rawValue) max_tokens=\(tokenBudget) timeout=\(Int(timeout))s tools=\(toolsCount) tool_choice=\(toolChoiceLabel) msgs=\(messages.count)"
             )
 
             do {
@@ -1357,10 +1492,13 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             "top_p": 0.95
         ]
 
-        // Pass identical tool schemas (including render_3d_scene) for ALL ReasoningEffort levels.
+        // Always pass identical tool schemas across ALL turns (including recovery/wrap-up)
+        // so the rendered prompt prefix stays byte-for-byte identical for KV prefix cache reuse.
+        payload["tools"] = LocalToolExecutor.openAIToolSchemas
         if allowTools {
-            payload["tools"] = LocalToolExecutor.openAIToolSchemas
             payload["tool_choice"] = "auto"
+        } else if mode != .plainSamplingOnly {
+            payload["tool_choice"] = "none"
         }
 
         switch mode {
@@ -1412,7 +1550,7 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
                     if let s = fn["arguments"] as? String {
                         argsStr = s
                     } else if let obj = fn["arguments"],
-                              let d = try? JSONSerialization.data(withJSONObject: obj) {
+                              let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
                         argsStr = String(decoding: d, as: UTF8.self)
                     } else {
                         argsStr = "{}"

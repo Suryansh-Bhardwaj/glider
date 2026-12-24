@@ -75,8 +75,7 @@ public actor LocalToolExecutor {
 
     // MARK: - Lean OpenAI Tool Schema (fast prefill on single-concurrency Splash)
 
-    public static var openAIToolSchemas: [[String: Any]] {
-        [
+    nonisolated(unsafe) public static let openAIToolSchemas: [[String: Any]] = [
             [
                 "type": "function",
                 "function": [
@@ -306,7 +305,8 @@ public actor LocalToolExecutor {
                                     "required": ["action"]
                                 ]
                             ]
-                        ]
+                        ],
+                        "required": ["action"]
                     ]
                 ]
             ],
@@ -545,7 +545,6 @@ public actor LocalToolExecutor {
                 ]
             ]
         ]
-    }
 
     // MARK: - Safety Classifier (Hard Boundary)
 
@@ -1296,11 +1295,33 @@ public actor LocalToolExecutor {
         return out.joined(separator: " ")
     }
 
+    private func inferredUIAction(from args: [String: Any]) -> String {
+        if let explicit = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if args["steps"] is [[String: Any]] {
+            return "batch"
+        }
+        if let text = args["text"] as? String, !text.isEmpty {
+            return "type"
+        }
+        if let key = args["key"] as? String, !key.isEmpty {
+            return "press_key"
+        }
+        if args["element_index"] != nil
+            || !((args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            || (args["x"] != nil && args["y"] != nil) {
+            return "click"
+        }
+        return ""
+    }
+
     private func classifySingleUIInteractSafety(
         _ args: [String: Any],
         inheritedAppName: String?
     ) -> ToolSafetyDisposition {
-        let action = ((args["action"] as? String) ?? "").lowercased()
+        let action = inferredUIAction(from: args)
         let rawApp = (args["app_name"] as? String) ?? inheritedAppName ?? ""
         let appName = rawApp.lowercased()
         let query = ((args["query"] as? String) ?? "").lowercased()
@@ -1513,7 +1534,7 @@ public actor LocalToolExecutor {
     }
 
     private func executeSingleUIInteract(_ args: [String: Any], inBatch: Bool = false) async -> ToolExecutionOutput {
-        let action = ((args["action"] as? String) ?? "").lowercased()
+        let action = inferredUIAction(from: args)
         let appName = args["app_name"] as? String
         let elementIndex = args["element_index"] as? Int
         let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1542,6 +1563,9 @@ public actor LocalToolExecutor {
             }
 
             switch action {
+            case "inspect_screen":
+                return await executeInspectScreen(args)
+
             case "focus_app":
                 guard let target = appName ?? query, !target.isEmpty else {
                     return ToolExecutionOutput(success: false, content: "Missing app_name for focus_app.")
@@ -2122,7 +2146,11 @@ public actor LocalToolExecutor {
         return ToolExecutionOutput(success: !hadError, content: results.joined(separator: "\n"))
     }
 
-    private func executeProcess(executable: String, arguments: [String]) async -> ToolExecutionOutput {
+    private func executeProcess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 15
+    ) async -> ToolExecutionOutput {
         let proc = Process()
         proc.environment = CuaDriverBridge.environment()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -2139,42 +2167,80 @@ public actor LocalToolExecutor {
             }
         }
 
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                proc.terminationHandler = { finished in
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let outStr = String(decoding: outData.prefix(6144), as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    let errStr = String(decoding: errData.prefix(2048), as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Drain stdout/stderr concurrently before termination to prevent >64KB pipe-buffer deadlocks.
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        let outReader = Task.detached(priority: .utility) { outHandle.readDataToEndOfFile() }
+        let errReader = Task.detached(priority: .utility) { errHandle.readDataToEndOfFile() }
 
-                    let combined: String
-                    if finished.terminationStatus == 0 {
-                        combined = outStr.isEmpty ? "Done." : outStr
-                    } else {
-                        combined = [outStr, errStr].filter { !$0.isEmpty }.joined(separator: "\n")
+        enum ProcessExitState: Sendable {
+            case exited(Int32)
+            case timedOut
+            case launchFailed(String)
+        }
+
+        let exitState: ProcessExitState = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let gate = SingleResumeBox()
+
+                let timeoutTask = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
+                    guard !Task.isCancelled, gate.tryClaim() else { return }
+                    if proc.isRunning {
+                        proc.terminate()
                     }
-                    continuation.resume(
-                        returning: ToolExecutionOutput(
-                            success: finished.terminationStatus == 0,
-                            content: combined.isEmpty ? "Exit code \(finished.terminationStatus)" : combined
-                        )
-                    )
+                    continuation.resume(returning: .timedOut)
+                }
+
+                proc.terminationHandler = { finished in
+                    timeoutTask.cancel()
+                    guard gate.tryClaim() else { return }
+                    continuation.resume(returning: .exited(finished.terminationStatus))
                 }
 
                 do {
                     try proc.run()
                 } catch {
-                    continuation.resume(
-                        returning: ToolExecutionOutput(success: false, content: "Process launch failed: \(error.localizedDescription)")
-                    )
+                    timeoutTask.cancel()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    guard gate.tryClaim() else { return }
+                    continuation.resume(returning: .launchFailed(error.localizedDescription))
                 }
             }
         } onCancel: {
             if proc.isRunning {
                 proc.terminate()
             }
+        }
+
+        switch exitState {
+        case .launchFailed(let message):
+            outReader.cancel()
+            errReader.cancel()
+            return ToolExecutionOutput(success: false, content: "Process launch failed: \(message)")
+        case .timedOut:
+            outReader.cancel()
+            errReader.cancel()
+            return ToolExecutionOutput(success: false, content: "Process timed out after \(Int(timeoutSeconds))s.")
+        case .exited(let status):
+            let outData = await outReader.value
+            let errData = await errReader.value
+            let outStr = String(decoding: outData.prefix(6144), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let errStr = String(decoding: errData.prefix(2048), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let combined: String
+            if status == 0 {
+                combined = outStr.isEmpty ? "Done." : outStr
+            } else {
+                combined = [outStr, errStr].filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+            return ToolExecutionOutput(
+                success: status == 0,
+                content: combined.isEmpty ? "Exit code \(status)" : combined
+            )
         }
     }
 
@@ -2570,7 +2636,19 @@ public actor LocalToolExecutor {
             }
         }
 
-        return await withTaskCancellationHandler {
+        // Drain stdout/stderr concurrently before termination to prevent >64KB pipe-buffer deadlocks.
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        let outReader = Task.detached(priority: .utility) { outHandle.readDataToEndOfFile() }
+        let errReader = Task.detached(priority: .utility) { errHandle.readDataToEndOfFile() }
+
+        enum ShellExitState: Sendable {
+            case exited(Int32)
+            case timedOut
+            case launchFailed(String)
+        }
+
+        let exitState: ShellExitState = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let gate = SingleResumeBox()
 
@@ -2580,53 +2658,59 @@ public actor LocalToolExecutor {
                     if proc.isRunning {
                         proc.terminate()
                     }
-                    continuation.resume(
-                        returning: ToolExecutionOutput(
-                            success: false,
-                            content: "Command timed out after \(Int(timeoutSeconds))s."
-                        )
-                    )
+                    continuation.resume(returning: .timedOut)
                 }
 
                 proc.terminationHandler = { finished in
                     timeoutTask.cancel()
                     guard gate.tryClaim() else { return }
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let outStr = String(decoding: outData, as: UTF8.self)
-                    let errStr = String(decoding: errData, as: UTF8.self)
-                    var combined = [outStr, errStr]
-                        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                        .joined(separator: "\n")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    if combined.count > maxOutputChars {
-                        combined = String(combined.prefix(maxOutputChars)) + "\n…[truncated at \(maxOutputChars) chars]"
-                    }
-
-                    let statusOK = (finished.terminationStatus == 0)
-                    let resultText = combined.isEmpty
-                        ? (statusOK ? "Done." : "Exit code \(finished.terminationStatus)")
-                        : combined
-                    continuation.resume(
-                        returning: ToolExecutionOutput(success: statusOK, content: resultText)
-                    )
+                    continuation.resume(returning: .exited(finished.terminationStatus))
                 }
 
                 do {
                     try proc.run()
                 } catch {
                     timeoutTask.cancel()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
                     guard gate.tryClaim() else { return }
-                    continuation.resume(
-                        returning: ToolExecutionOutput(success: false, content: "Process launch failed: \(error.localizedDescription)")
-                    )
+                    continuation.resume(returning: .launchFailed(error.localizedDescription))
                 }
             }
         } onCancel: {
             if proc.isRunning {
                 proc.terminate()
             }
+        }
+
+        switch exitState {
+        case .launchFailed(let message):
+            outReader.cancel()
+            errReader.cancel()
+            return ToolExecutionOutput(success: false, content: "Process launch failed: \(message)")
+        case .timedOut:
+            outReader.cancel()
+            errReader.cancel()
+            return ToolExecutionOutput(success: false, content: "Command timed out after \(Int(timeoutSeconds))s.")
+        case .exited(let status):
+            let outData = await outReader.value
+            let errData = await errReader.value
+            let outStr = String(decoding: outData, as: UTF8.self)
+            let errStr = String(decoding: errData, as: UTF8.self)
+            var combined = [outStr, errStr]
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if combined.count > maxOutputChars {
+                combined = String(combined.prefix(maxOutputChars)) + "\n…[truncated at \(maxOutputChars) chars]"
+            }
+
+            let statusOK = (status == 0)
+            let resultText = combined.isEmpty
+                ? (statusOK ? "Done." : "Exit code \(status)")
+                : combined
+            return ToolExecutionOutput(success: statusOK, content: resultText)
         }
     }
 
