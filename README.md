@@ -15,6 +15,7 @@ I started building Glider after getting tired of choosing between slow local set
 - Cloud API support for OpenAI, Anthropic, Gemini, or any custom OpenAI-compatible endpoint, with API keys stored in macOS Keychain
 - Built-in local voice output powered by Kokoro
 - Desktop UI control and screen inspection via CuaDriverBridge
+- Built-in drawing and 3D model support
 
 ## Install
 
