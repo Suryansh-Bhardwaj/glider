@@ -893,12 +893,60 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         return "\(call.name)::\(normalizedArgs)"
     }
 
-    /// Keeps the active tool-loop `messages` lean across long multi-round runs by retaining only
-    /// the most recent screenshot attachments and bulky `inspect_screen` AX trees.
+    private static let estimatedToolSchemaTokens: Int = {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: LocalToolExecutor.openAIToolSchemas,
+            options: [.sortedKeys]
+        ) else {
+            return 5_500
+        }
+        return max(1, data.count / 4)
+    }()
+
+    /// Lightweight, read-only token estimate for the prompt sent to Splash.
+    /// Counts static tool schemas, text (~4 chars/token), and vision attachments (~1,600 tokens each).
+    private func estimatePromptTokens(for messages: [[String: Any]]) -> Int {
+        var total = Self.estimatedToolSchemaTokens
+        for msg in messages {
+            total += 6 // role + message framing overhead
+            if let text = msg["content"] as? String {
+                total += text.count / 4
+            } else if let parts = msg["content"] as? [[String: Any]] {
+                for part in parts {
+                    if (part["type"] as? String) == "image_url" {
+                        total += 1_600
+                    } else if let text = part["text"] as? String {
+                        total += text.count / 4
+                    }
+                }
+            }
+            if let toolCalls = msg["tool_calls"] as? [[String: Any]] {
+                for call in toolCalls {
+                    total += 8
+                    if let fn = call["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String {
+                            total += name.count / 4
+                        }
+                        if let args = fn["arguments"] as? String {
+                            total += args.count / 4
+                        }
+                    }
+                }
+            }
+        }
+        return total
+    }
+
+    /// Hysteresis (batch) pruning for the active tool-loop `messages`:
+    /// keeps `messages` strictly append-only between cleanup batches so Splash's KV prefix cache
+    /// stays valid across turns, only batch-pruning when a high-water mark or token safety valve hits.
     private func pruneOldLoopContext(
         in messages: inout [[String: Any]],
-        maxScreenshots: Int = 1,
-        maxAXTrees: Int = 4
+        screenshotTriggerCount: Int = 8,
+        keepScreenshots: Int = 2,
+        axTriggerCount: Int = 12,
+        keepAXTrees: Int = 4,
+        tokenSafetyValve: Int = 38_000
     ) {
         var screenshotIndices: [Int] = []
         var axToolIndices: [Int] = []
@@ -918,9 +966,23 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
             }
         }
 
+        let beforeScreenshots = screenshotIndices.count
+        let beforeAX = axToolIndices.count
+        let estTokens = estimatePromptTokens(for: messages)
+
+        let screenshotTriggered = beforeScreenshots >= screenshotTriggerCount
+        let axTriggered = beforeAX >= axTriggerCount
+        let tokenValveTriggered = estTokens >= tokenSafetyValve
+
+        let shouldPruneScreenshots = screenshotTriggered || (tokenValveTriggered && beforeScreenshots > keepScreenshots)
+        let shouldPruneAX = axTriggered || (tokenValveTriggered && beforeAX > keepAXTrees)
+
+        // Stay strictly append-only between batch prune events.
+        guard shouldPruneScreenshots || shouldPruneAX else { return }
+
         var prunedScreenshots = 0
-        if screenshotIndices.count > maxScreenshots {
-            for idx in screenshotIndices.dropLast(maxScreenshots) {
+        if shouldPruneScreenshots && beforeScreenshots > keepScreenshots {
+            for idx in screenshotIndices.dropLast(keepScreenshots) {
                 var replacement = "[Older screenshot pruned to save context]"
                 if let parts = messages[idx]["content"] as? [[String: Any]] {
                     for part in parts {
@@ -938,17 +1000,26 @@ public actor SplashReasoningClient: ReasoningClientProtocol {
         }
 
         var prunedAX = 0
-        if axToolIndices.count > maxAXTrees {
-            for idx in axToolIndices.dropLast(maxAXTrees) {
+        if shouldPruneAX && beforeAX > keepAXTrees {
+            for idx in axToolIndices.dropLast(keepAXTrees) {
                 messages[idx]["content"] = "[Older inspect_screen tree pruned to save context]"
                 prunedAX += 1
             }
         }
 
         if prunedScreenshots > 0 || prunedAX > 0 {
+            let afterScreenshots = beforeScreenshots - prunedScreenshots
+            let afterAX = beforeAX - prunedAX
+            let postEstTokens = estimatePromptTokens(for: messages)
+            var triggers: [String] = []
+            if screenshotTriggered { triggers.append("screenshots") }
+            if axTriggered { triggers.append("ax") }
+            if tokenValveTriggered { triggers.append("token_valve") }
+            let triggerLabel = triggers.joined(separator: "+")
+
             GliderLogger.shared.info(
                 "ContextPrune",
-                "Pruned \(prunedScreenshots) older screenshot(s) and \(prunedAX) older AX tree(s) (kept latest \(maxScreenshots) screenshots / \(maxAXTrees) AX trees)."
+                "batch_prune screenshots=\(beforeScreenshots)->\(afterScreenshots) ax=\(beforeAX)->\(afterAX) est_tokens=\(estTokens)->\(postEstTokens) trigger=\(triggerLabel)"
             )
         }
     }
